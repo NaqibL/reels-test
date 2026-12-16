@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "format": "reel",
+  "canvas": {"width": 1080, "height": 1920, "fps": 30},
+  "segments": [
+    {"asset_id": "a1", "type": "video", "source_in": 0.5, "source_out": 2.5, "fit": "cover",
+     "focus": {"x": 0.7, "y": 0.5}, "keep_source_audio": true, "transition_in": "cut"},
+    {"asset_id": "a2", "type": "video", "source_in": 0.0, "source_out": 1.5, "fit": "contain",
+     "focus": {"x": 0.5, "y": 0.5}, "keep_source_audio": false, "transition_in": "crossfade"},
+    {"asset_id": "a3", "type": "image", "duration": 1.8, "fit": "cover",
+     "focus": {"x": 0.5, "y": 0.5}, "motion": "zoom_in", "transition_in": "crossfade"},
+    {"asset_id": "a1", "type": "video", "source_in": 2.8, "source_out": 3.9, "fit": "contain",
+     "focus": {"x": 0.5, "y": 0.5}, "keep_source_audio": true, "transition_in": "cut"}
+  ],
+  "captions": [
+    {"text": "Sunday long run", "start": 0.0, "end": 2.0, "position": "top", "style": "title"},
+    {"text": "First tracks before the lifts got busy", "start": 2.5, "end": 5.0, "position": "bottom", "style": "body"}
+  ],
+  "audio": {"mode": "source", "favourite_id": null, "audio_volume": 100, "video_volume": 100, "sync_to_beats": false},
+  "notes": "Fixture spec covering every renderer feature."
+}
