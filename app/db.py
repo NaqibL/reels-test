@@ -176,3 +176,66 @@ class Database:
         with self._read() as conn:
             rows = conn.execute("SELECT * FROM assets WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
         return [dict(r) for r in rows]
+
+    def update_asset(self, asset_id: int, **fields: Any) -> None:
+        allowed = {"r2_key", "duration", "width", "height", "has_audio", "keyframe_keys"}
+        if not fields or not set(fields) <= allowed:
+            raise ValueError(f"cannot update asset fields {sorted(set(fields) - allowed)}")
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        with self._write() as conn:
+            conn.execute(f"UPDATE assets SET {assignments} WHERE id = ?", (*fields.values(), asset_id))
+
+    def jobs_finished_before(self, cutoff_iso: str) -> list[dict[str, Any]]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE state IN ('done', 'cancelled') AND updated_at < ? ORDER BY id",
+                (cutoff_iso,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- specs ----------------------------------------------------------
+    def add_spec(self, job_id: int, version: int, spec_json: str, revision_request: str | None) -> int:
+        """Every version is kept; a revision adds a row and never overwrites one."""
+        with self._write() as conn:
+            cur = conn.execute(
+                "INSERT INTO specs (job_id, version, spec_json, revision_request, created_at) VALUES (?, ?, ?, ?, ?)",
+                (job_id, version, spec_json, revision_request, now()),
+            )
+            return int(cur.lastrowid)
+
+    def latest_spec(self, job_id: int) -> dict[str, Any] | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM specs WHERE job_id = ? ORDER BY version DESC LIMIT 1", (job_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    # --- favourite audios -----------------------------------------------
+    def add_favourite(self, nickname: str, audio_id: str, audio_type: str, title: str | None, artist: str | None) -> int:
+        with self._write() as conn:
+            cur = conn.execute(
+                "INSERT INTO favourite_audios (nickname, audio_id, audio_type, title, artist, checked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(nickname) DO UPDATE SET audio_id = excluded.audio_id, "
+                "audio_type = excluded.audio_type, title = excluded.title, artist = excluded.artist, "
+                "tempo = NULL, beat_times_json = NULL, checked_at = excluded.checked_at",
+                (nickname, audio_id, audio_type, title, artist, now()),
+            )
+            row = conn.execute("SELECT id FROM favourite_audios WHERE nickname = ?", (nickname,)).fetchone()
+            return int(row["id"]) if row else int(cur.lastrowid)
+
+    def set_favourite_beats(self, favourite_id: int, tempo: float | None, beat_times_json: str | None) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE favourite_audios SET tempo = ?, beat_times_json = ?, checked_at = ? WHERE id = ?",
+                (tempo, beat_times_json, now(), favourite_id),
+            )
+
+    def get_favourite(self, favourite_id: int) -> dict[str, Any] | None:
+        with self._read() as conn:
+            row = conn.execute("SELECT * FROM favourite_audios WHERE id = ?", (favourite_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_favourites(self) -> list[dict[str, Any]]:
+        with self._read() as conn:
+            rows = conn.execute("SELECT * FROM favourite_audios ORDER BY nickname").fetchall()
+        return [dict(r) for r in rows]

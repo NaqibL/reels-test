@@ -13,7 +13,11 @@ class Storage(Protocol):
     def upload_file(self, path: Path, key: str, content_type: str | None = None) -> None: ...
     def presigned_put(self, key: str, content_type: str, expires_s: int) -> str: ...
     def presigned_get(self, key: str, expires_s: int) -> str: ...
+    def read_url(self, key: str) -> str: ...
+    def download_file(self, key: str, path: Path) -> None: ...
+    def read_bytes(self, key: str) -> bytes: ...
     def size(self, key: str) -> int | None: ...
+    def list_keys(self, prefix: str) -> list[str]: ...
     def delete(self, key: str) -> None: ...
 
 
@@ -55,6 +59,22 @@ class R2Storage:
         return self._s3.generate_presigned_url(
             "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=expires_s
         )
+
+    def read_url(self, key: str) -> str:
+        """Something FFmpeg can open directly; it fetches only the byte ranges it needs."""
+        return self.presigned_get(key, 2 * 3600)
+
+    def download_file(self, key: str, path: Path) -> None:
+        self._s3.download_file(self.bucket, key, str(path))
+
+    def read_bytes(self, key: str) -> bytes:
+        return self._s3.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
+    def list_keys(self, prefix: str) -> list[str]:
+        keys: list[str] = []
+        for page in self._s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix):
+            keys += [item["Key"] for item in page.get("Contents", [])]
+        return keys
 
     def size(self, key: str) -> int | None:
         from botocore.exceptions import ClientError

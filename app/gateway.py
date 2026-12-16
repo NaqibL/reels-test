@@ -28,7 +28,8 @@ from .config import (
     Settings,
 )
 from .db import Database
-from .orchestrator import JobState, Orchestrator
+from .instagram import InstagramError
+from .orchestrator import JobState, Pipeline, Workers
 from .storage import Storage, source_key
 from .telegram import Telegram, TelegramError
 
@@ -38,13 +39,28 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp"}
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mts", ".3gp"}
 
 HELP = (
-    "Send me photos and video clips, then tell me what you want.\n\n"
+    "Send me photos and video clips, tell me what you want, then send /go.\n\n"
     "/new - start a new edit\n"
     "/upload - link for files too big for Telegram (over 20 MB)\n"
-    "/go - I have everything, make the edit\n"
+    "/go - I have sent everything, make the edit\n"
     "/status - where the current edit is\n"
-    "/cancel - drop the current edit"
+    "/cancel - drop the current edit\n"
+    "/audio <name> - search Instagram audio\n"
+    "/saveaudio <number> <nickname> - save a search result\n"
+    "/audios - list saved audio"
 )
+BUSY = {
+    JobState.ANALYSING: "I am still reading your files.",
+    JobState.PLANNING: "I am still planning the edit.",
+    JobState.RENDERING_PREVIEW: "The preview is still rendering.",
+    JobState.RENDERING_FINAL: "The final file is still rendering.",
+    JobState.PUBLISHING: "It is still publishing.",
+}
+
+
+def internal_secret(webhook_secret: str) -> str:
+    """Shared secret for worker and cron callbacks, derived so no extra variable is needed."""
+    return hmac.new(webhook_secret.encode(), b"internal", hashlib.sha256).hexdigest()
 
 
 def media_kind(mime: str | None, filename: str | None) -> str | None:
@@ -81,12 +97,14 @@ class SignRequest(BaseModel):
 class Bot:
     """Handles one Telegram update at a time for the single allowlisted owner."""
 
-    def __init__(self, settings: Settings, db: Database, telegram: Telegram, storage: Storage) -> None:
+    def __init__(self, settings: Settings, db: Database, telegram: Telegram, storage: Storage,
+                 workers: Workers, **pipeline_options: Any) -> None:
         self.settings = settings
         self.db = db
         self.tg = telegram
         self.storage = storage
-        self.orch = Orchestrator(db)
+        self.pipeline = Pipeline(settings, db, telegram, storage, workers, **pipeline_options)
+        self.orch = self.pipeline.orch
         self._seen: OrderedDict[int, None] = OrderedDict()
         # Albums arrive as several updates at once; handle them one at a time.
         self._lock = asyncio.Lock()
@@ -117,7 +135,7 @@ class Bot:
 
         async with self._lock:
             if callback:
-                await self.tg.answer_callback_query(callback["id"], "That button is not active yet.")
+                await self.handle_callback(callback)
             elif message:
                 await self.handle_message(message, base_url)
 
@@ -145,8 +163,54 @@ class Bot:
         elif job["state"] == JobState.COLLECTING:
             self.orch.add_to_brief(job["id"], text)
             await self.say("Added to the brief. Send /go when you have sent everything.")
+        elif job["state"] == JobState.AWAITING_REVIEW:
+            await self.pipeline.revise(job, text)
+        elif job["state"] == JobState.AWAITING_DELIVERY:
+            self.pipeline.set_post_caption(job["id"], text)
+            await self.say("Caption saved for the Instagram post.")
+        elif job["state"] == JobState.FAILED:
+            await self.say(f'Edit #{job["id"]} stopped with an error. Send /retry to try again or /cancel to drop it.')
         else:
-            await self.say(f'Edit #{job["id"]} is {job["state"].replace("_", " ")}. Changes are not available yet.')
+            await self.say(f'{BUSY.get(JobState(job["state"]), "I am still working.")} I will message you when it is done.')
+
+    # --- buttons --------------------------------------------------------
+    async def handle_callback(self, callback: dict[str, Any]) -> None:
+        action, _, rest = str(callback.get("data", "")).partition(":")
+        parts = rest.split(":")
+        job = self.db.get_job(int(parts[0])) if parts[0].isdigit() else None
+        toast: str | None = None
+        if job is None:
+            toast = "That edit no longer exists."
+        elif action == "approve" and len(parts) == 2:
+            toast = await self.pipeline.approve(job, int(parts[1]))
+        elif action == "revise":
+            toast = None if job["state"] == JobState.AWAITING_REVIEW else "That preview is out of date."
+            if toast is None:
+                await self.say("Tell me what to change.")
+        elif action == "cancel":
+            if job["state"] in (JobState.DONE, JobState.CANCELLED):
+                toast = "That edit is already closed."
+            else:
+                self.orch.transition(job["id"], JobState.CANCELLED)
+                await self.say(f'Cancelled edit #{job["id"]}.')
+        elif action == "file":
+            toast = await self.pipeline.send_file(job)
+        elif action == "pub" and len(parts) == 2 and parts[1] in ("reel", "story"):
+            toast = await self.pipeline.confirm_publish(job, parts[1])
+        elif action == "confirm" and len(parts) == 3 and parts[1] in ("reel", "story") and parts[2].isdigit():
+            toast = await self.pipeline.publish(job, parts[1], int(parts[2]))
+        elif action == "back":
+            if job["state"] == JobState.AWAITING_DELIVERY:
+                await self.pipeline._send_delivery_prompt(job["id"])
+        elif action == "retry":
+            toast = await self.pipeline.retry(job)
+        else:
+            toast = "I did not understand that button."
+        await self.tg.answer_callback_query(callback["id"], toast)
+        message = callback.get("message") or {}
+        # One-shot buttons: remove them once used so a second tap cannot act twice.
+        if toast is None and action in ("approve", "cancel", "file", "confirm", "retry") and message.get("message_id"):
+            await self.tg.clear_buttons(self.owner, message["message_id"])
 
     # --- commands -------------------------------------------------------
     async def handle_command(self, command: str, argument: str, base_url: str) -> None:
@@ -181,11 +245,22 @@ class Bot:
         elif command == "/go":
             if job is None:
                 await self.say("No edit is open. Send photos or clips first.")
+            elif job["state"] != JobState.COLLECTING:
+                await self.say(f'Edit #{job["id"]} is already under way. /status shows where it is.')
             else:
-                count = len(self.db.list_assets(job["id"]))
-                await self.say(f"Your {count} file(s) are saved. Making the edit is not built yet.")
-        elif command in ("/audio", "/saveaudio", "/audios"):
-            await self.say("Instagram audio is not built yet.")
+                if argument:
+                    self.orch.add_to_brief(job["id"], argument)
+                await self.pipeline.start(job)
+        elif command == "/retry":
+            toast = await self.pipeline.retry(job) if job else "No edit is open."
+            if toast:
+                await self.say(toast)
+        elif command == "/audio":
+            await self.pipeline.audio_search(argument)
+        elif command == "/saveaudio":
+            await self.pipeline.save_audio(argument)
+        elif command == "/audios":
+            await self.pipeline.list_audios()
         else:
             await self.say("I do not know that command. /help lists what I can do.")
 
@@ -380,10 +455,55 @@ def public_base_url(request: Request) -> str:
     return f"{scheme}://{host}"
 
 
-def create_app(settings: Settings, db: Database, telegram: Telegram, storage: Storage) -> FastAPI:
+class TokenBody(BaseModel):
+    token: str = Field(min_length=20)
+
+
+def create_app(settings: Settings, db: Database, telegram: Telegram, storage: Storage,
+               workers: Workers, **pipeline_options: Any) -> FastAPI:
     app = FastAPI(title="reel-pipeline", docs_url=None, redoc_url=None, openapi_url=None)
-    bot = Bot(settings, db, telegram, storage)
+    bot = Bot(settings, db, telegram, storage, workers, **pipeline_options)
     app.state.bot = bot
+    secret = internal_secret(settings.telegram_webhook_secret)
+
+    def check_internal(request: Request) -> None:
+        given = request.headers.get("x-internal-secret", "")
+        if not hmac.compare_digest(given.encode(), secret.encode()):
+            raise HTTPException(403, "forbidden")
+
+    @app.post("/internal/event")
+    async def internal_event(request: Request) -> dict[str, bool]:
+        """A worker reports that a stage finished."""
+        check_internal(request)
+        event = await request.json()
+        async with bot._lock:
+            try:
+                await bot.pipeline.handle_event(event)
+            except Exception:
+                log.exception("failed to handle event for %s", event.get("ref"))
+                try:
+                    await bot.say("Something went wrong after a step finished. Send /status to see where things are.")
+                except Exception:
+                    log.exception("could not report the failure to the owner")
+        return {"ok": True}
+
+    @app.post("/internal/instagram-token")
+    async def internal_token(request: Request, body: TokenBody) -> dict[str, Any]:
+        check_internal(request)
+        try:
+            return await bot.pipeline.set_instagram_token(body.token)
+        except InstagramError as exc:
+            raise HTTPException(400, exc.plain()) from None
+
+    @app.post("/internal/cron")
+    async def internal_cron(request: Request) -> dict[str, Any]:
+        """Scheduled housekeeping: renew the Instagram token when due, delete old media."""
+        check_internal(request)
+        force = request.query_params.get("force_refresh") == "1"
+        async with bot._lock:
+            token = await bot.pipeline.refresh_token_if_needed(force=force)
+            removed = await bot.pipeline.cleanup()
+        return {"token": token, "removed": removed}
 
     @app.get("/health")
     async def health() -> dict[str, bool]:
@@ -396,7 +516,10 @@ def create_app(settings: Settings, db: Database, telegram: Telegram, storage: St
             raise HTTPException(403, "forbidden")
         update = await request.json()
         try:
-            await bot.handle_update(update, public_base_url(request))
+            base_url = public_base_url(request)
+            if db.get_setting("base_url") != base_url:
+                db.set_setting("base_url", base_url)
+            await bot.handle_update(update, base_url)
         except Exception:
             # Always answer 200, or Telegram redelivers the same update repeatedly.
             log.exception("failed to handle update %s", update.get("update_id"))

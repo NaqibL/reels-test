@@ -106,7 +106,7 @@ def test_upload_link_accepts_a_large_file(env):
     ).json()
     key = signed["url"].removeprefix("https://r2.test/").split("?")[0]
     assert key.startswith("jobs/1/source/")
-    env.storage.objects[key] = b"x" * 1234  # the browser PUTs straight to R2
+    env.storage.put(key, b"x" * 1234)  # the browser PUTs straight to R2
 
     assert env.client.post(f"/upload/{token}/complete").json() == {"added": 1}
     asset = env.db.list_assets(1)[0]
