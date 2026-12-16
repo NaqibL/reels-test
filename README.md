@@ -1,98 +1,77 @@
 # Reel pipeline
 
-A single-user Telegram bot that turns photos and clips plus a short brief into a finished
-9:16 Instagram Reel or Story. Everything runs on Modal; media lives in Cloudflare R2.
+A single-user Telegram bot that turns your photos and clips plus a short brief into a finished
+9:16 Instagram Reel or Story. You only ever use Telegram. The code runs on Modal, media lives in
+Cloudflare R2, Claude plans each edit, and FFmpeg renders it.
 
-**Status:** milestone 1 of 6. The bot answers its owner, stores photos and videos in R2, and
-takes large files through an upload link. Editing, previews and publishing are not built yet.
+**To set it up, follow [SETUP.md](SETUP.md).** It is a step-by-step guide with a test for every
+feature and a list of what has not been verified against live services yet.
 
-## One-time setup
+## How it works
 
-You do these by hand because they involve your own accounts. Never send a password or token
-to the bot or put one in this repository.
+1. You send media and a brief, then `/go`.
+2. A worker probes each file and extracts small frames.
+3. Claude looks at the frames and the brief and writes an edit spec (JSON). It never touches media.
+4. A worker renders a low-resolution preview; the bot sends it with Approve, Revise and Cancel.
+5. A change request in plain words produces a new spec version and a new preview.
+6. Approve renders the full-quality file.
+7. You choose: publish as a Reel, publish as a Story, or receive the file.
 
-### 1. Telegram
+Nothing is published without two taps on that specific render, and a publish is never retried
+automatically.
 
-1. In Telegram, open **@BotFather**, send `/newbot`, and follow the prompts. Copy the token.
-2. Open **@userinfobot** and send it any message. Copy your numeric ID.
-3. Make up a webhook secret: 32 or more letters and digits (`python -c "import secrets; print(secrets.token_hex(24))"`).
+## Layout
 
-### 2. Cloudflare R2
-
-1. Create a Cloudflare account, open **R2**, and create a bucket (for example `reels`).
-2. **R2 > Manage API tokens > Create token**, permission **Object Read & Write**, limited to that
-   bucket. Copy the Access Key ID and Secret Access Key. Your Account ID is on the R2 overview page.
-3. Bucket **Settings > CORS policy**: add the policy below so the upload page can send files
-   straight to R2. Replace the origin after your first deploy if you want it locked to your URL.
-
-   ```json
-   [{"AllowedOrigins": ["*"], "AllowedMethods": ["PUT"], "AllowedHeaders": ["content-type"], "MaxAgeSeconds": 3600}]
-   ```
-
-### 3. Anthropic
-
-Create an API key at console.anthropic.com and set a monthly spend limit. It is not used until
-milestone 3, but it lives in the same secret.
-
-### 4. Modal
-
-1. Create a Modal account and set a spending cap or budget alert in its settings.
-2. `pip install modal` then `modal setup`.
-3. Create one secret named `reel-pipeline` (Modal dashboard > Secrets > Custom) with:
-
-   | Variable | Value |
-   |---|---|
-   | `TELEGRAM_BOT_TOKEN` | from BotFather |
-   | `TELEGRAM_WEBHOOK_SECRET` | the secret you made up |
-   | `OWNER_TELEGRAM_ID` | your numeric ID |
-   | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | from Cloudflare |
-   | `ANTHROPIC_API_KEY`, `PLANNER_MODEL` | from milestone 3 |
-   | `META_APP_ID`, `META_APP_SECRET`, `IG_USER_ID`, `GRAPH_API_VERSION` | from milestone 5; leave out until then |
-
-## Deploy
-
-```bash
-modal deploy -m app.modal_app             # prints the web URL
-modal run -m app.modal_app::set_webhook   # once, and again if the URL changes
+```
+app/modal_app.py     Modal app: web endpoint, worker function, daily scheduled function
+app/gateway.py       FastAPI routes: Telegram webhook, upload page, internal callbacks
+app/orchestrator.py  job state machine and the pipeline that drives it
+app/stages.py        analyse, plan, render, beats, publish: plain functions run by workers
+app/planner.py       prompt building, Claude call, validation, one repair attempt
+app/spec.py          pydantic models and validation for the edit spec
+app/render/probe.py  ffprobe, keyframes, upright JPEG copies of photos
+app/render/build.py  edit spec -> one FFmpeg command (single pass)
+app/render/beats.py  beat detection: ffmpeg-skill first, librosa fallback
+app/instagram.py     Graph API client
+app/storage.py       R2 helpers
+app/db.py            SQLite access (file on a Modal Volume)
+app/telegram.py      Bot API helpers
+app/config.py        settings from environment variables
+scripts/setup_secret.py   creates the Modal secret from prompts
+spike/               milestone 0 renderer report and check scripts
+tests/               pytest suite and tiny fixtures
 ```
 
-## Using the bot
+## Design notes
 
-| Command | What it does |
-|---|---|
-| `/new` | Starts an edit. Sending a photo or clip with no edit open starts one too |
-| `/upload` | Replies with a link for files over 20 MB. Works once, for 30 minutes, up to 30 files of 5 GB each |
-| `/status` | Shows the current edit |
-| `/cancel` | Cancels the current edit |
-| `/go` | Will start the edit (milestone 4) |
-
-Text sent while an edit is collecting files is added to its brief. Messages from anyone but the
-owner are ignored and logged.
-
-Action-camera and phone clips are usually over 20 MB, so `/upload` is the normal route for video.
-Send photos as files (not compressed photos) if you want full quality.
+- **Renderer.** Our own single-pass FFmpeg builder: one encode, per-clip framing, mixed cuts and
+  crossfades, HDR phone footage converted to standard colour. `kajisho5/ffmpeg-skill` (MIT,
+  pinned to commit `041d3f3`) is installed in the worker image for beat detection and a Reels
+  compliance check. See `spike/REPORT.md` for the comparison.
+- **One database writer.** Only the web container writes SQLite. Workers get everything they need
+  in their payload and report back through an authenticated internal route.
+- **Large media.** FFmpeg reads sources through presigned URLs and fetches only the parts it
+  needs, so a 4 GB clip is not downloaded to trim two seconds from it.
+- **Secrets.** All in one Modal secret, read from environment variables. The Instagram token lives
+  in the database. Tokens are kept out of logs, errors and Telegram replies.
 
 ## Develop
 
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
-python tests/fixtures/make_fixtures.py   # only if you need to regenerate fixtures; needs FFmpeg
 pytest
 ```
 
-Tests use fakes for Telegram and R2 and never call a live service.
+Tests need FFmpeg 6.1 or later and use stand-ins for Telegram, R2, Anthropic and Meta. No test
+can publish. Two extras:
 
-## Layout
+```bash
+python tests/fixtures/make_fixtures.py     # regenerate the fixtures
+python -m app.render.build tests/fixtures/spec_basic.json \
+  --asset a1=tests/fixtures/clip_landscape.mp4 --asset a2=tests/fixtures/clip_portrait.mp4 \
+  --asset a3=tests/fixtures/photo.jpg -o out.mp4            # render a spec from the command line
+```
 
-```
-app/modal_app.py     Modal app, image, web endpoint
-app/gateway.py       FastAPI routes: Telegram webhook, upload page
-app/orchestrator.py  job state machine
-app/telegram.py      Bot API helpers
-app/storage.py       R2 helpers
-app/db.py            SQLite access (file on a Modal Volume)
-app/config.py        settings from environment variables
-spike/               milestone 0 renderer report and check scripts
-tests/               pytest suite and tiny fixtures
-```
+Beat-detection tests run when `FFMPEG_SKILL_DIR` points at a checkout of ffmpeg-skill or when
+`librosa` is installed; otherwise they are skipped.

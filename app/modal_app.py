@@ -83,6 +83,33 @@ def run_stage(stage: str, payload: dict[str, Any], ref: str, attempt: str, callb
     _post_internal(f"{callback_url}/internal/event", {"ref": ref, "stage": stage, "attempt": attempt, **outcome})
 
 
+class VolumeCommitter:
+    """Commits the volume shortly after each database write, off the event loop.
+    Modal also commits in the background and when the container stops."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self._dirty = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def __call__(self) -> None:
+        self._dirty.set()
+
+    def _loop(self) -> None:
+        import logging
+        import time
+
+        while True:
+            self._dirty.wait()
+            time.sleep(0.5)  # gather a burst of writes into one commit
+            self._dirty.clear()
+            try:
+                volume.commit()
+            except Exception:
+                logging.getLogger(__name__).exception("volume commit failed")
+
+
 class ModalWorkers:
     def __init__(self, db: Any) -> None:
         self.db = db
@@ -107,7 +134,7 @@ def web():
 
     logging.basicConfig(level=logging.INFO)
     settings = Settings.from_env()
-    db = Database(f"{DATA_DIR}/reels.db", after_write=volume.commit)
+    db = Database(f"{DATA_DIR}/reels.db", after_write=VolumeCommitter())
     return create_app(settings, db, Telegram(settings.telegram_bot_token), R2Storage(settings), ModalWorkers(db))
 
 
